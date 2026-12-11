@@ -22,6 +22,8 @@ uniform ivec3 uSize;
 uniform int uZ;
 uniform int uMode;
 uniform int uFillY;
+uniform vec4 uSite[3];
+uniform int uNSite;
 uniform uint uSeed;
 uniform float uP;
 out uvec4 o;
@@ -35,6 +37,18 @@ float rnd(ivec3 p) {
 uint at(ivec3 p) {
   if (p.x < 0 || p.y < 0 || p.z < 0 || p.x >= uSize.x || p.y >= uSize.y || p.z >= uSize.z) return 0u;
   return texelFetch(uSrc, p, 0).r;
+}
+// форма плодового тела: ножка + шляпка, s.xyz центр основания, s.w текущий размер
+bool inFruit(ivec3 p, vec4 s) {
+  vec3 q = vec3(p) + 0.5 - s.xyz;
+  float r = s.w;
+  float dxz = length(q.xz);
+  float stalkR = max(0.6, 0.22 * r);
+  if (q.y >= -0.5 && q.y <= 1.3 * r && dxz <= stalkR) return true;
+  float k = 0.9 + 0.2 * float(hsh(uint(p.x) * 73856093u ^ uint(p.y) * 19349663u ^ uint(p.z) * 83492791u) >> 8) / 16777216.0;
+  float cy = q.y - 1.2 * r;
+  vec2 e = vec2(dxz / (r * k), cy / (0.55 * r * k));
+  return cy >= -0.15 * r && dot(e, e) <= 1.0;
 }
 void main() {
   ivec3 p = ivec3(ivec2(gl_FragCoord.xy), uZ);
@@ -51,6 +65,14 @@ void main() {
       v = n > 3 ? 1u : (n < 3 ? 0u : cur);
     } else if (uMode == 2) {
       v = (cur == 1u && rnd(p) < uP) ? 2u : cur;
+    } else if (uMode == 4) {
+      v = cur;
+      if (cur == 0u || cur == 2u) {
+        for (int s = 0; s < 3; s++) {
+          if (s >= uNSite) break;
+          if (inFruit(p, uSite[s])) { v = 3u; break; }
+        }
+      }
     } else {
       int n = int(a == 2u) + int(b == 2u) + int(c == 2u) + int(d == 2u) + int(e == 2u) + int(f == 2u);
       v = cur;
@@ -113,7 +135,7 @@ void voxel() {
   n[axis] = -float(st[axis]);
   float lit = 0.55 + 0.45 * (dot(n, normalize(vec3(0.4, 0.9, 0.6))) * 0.5 + 0.5);
   float r = float(hsh(uint(c.x) + hsh(uint(c.y) + hsh(uint(c.z)))) >> 8) * (1.0 / 16777216.0);
-  vec3 base = v == 2u ? vec3(0.96, 0.96, 0.91) : vec3(0.30, 0.21, 0.14);
+  vec3 base = v == 3u ? vec3(0.85, 0.48, 0.20) : (v == 2u ? vec3(0.96, 0.96, 0.91) : vec3(0.30, 0.21, 0.14));
   base *= 0.9 + 0.2 * r;
   float f = clamp(th / uFar, 0.0, 1.0);
   o = vec4(base * lit * (1.0 - 0.5 * f), 1.0);
@@ -147,6 +169,28 @@ void main() {
   }
 }`;
 
+// Грубая карта по колонкам: для каждого блока CB×CB (x,z) считает колонки, у которых самый верхний непустой воксель - мицелий
+const COARSE_FS = `#version 300 es
+precision highp float; precision highp int; precision highp usampler3D;
+uniform usampler3D uSrc;
+uniform ivec3 uSize;
+uniform int uZ;
+uniform int uB;
+out uvec4 o;
+void main() {
+  int bx = int(gl_FragCoord.x) * uB, bz = uZ * uB;
+  uint cnt = 0u;
+  for (int k = 0; k < uB; k++) for (int i = 0; i < uB; i++) {
+    int x = bx + i, z = bz + k;
+    if (x >= uSize.x || z >= uSize.z) continue;
+    for (int y = uSize.y - 1; y >= 0; y--) {
+      uint v = texelFetch(uSrc, ivec3(x, y, z), 0).r;
+      if (v != 0u) { if (v == 2u) cnt++; break; }
+    }
+  }
+  o = uvec4(cnt, cnt, 0u, 0u);
+}`;
+
 function program(fs) {
   const mk = (type, src) => {
     const s = gl.createShader(type);
@@ -161,9 +205,10 @@ function program(fs) {
   if (!gl.getProgramParameter(p, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(p));
   return p;
 }
-const sp = program(SIM_FS), rp = program(RENDER_FS);
+const sp = program(SIM_FS), rp = program(RENDER_FS), cp = program(COARSE_FS);
 const loc = (p, names) => { const o = {}; for (const n of names) o[n] = gl.getUniformLocation(p, n); return o; };
-const su = loc(sp, ['uSrc', 'uSize', 'uZ', 'uMode', 'uFillY', 'uSeed', 'uP']);
+const su = loc(sp, ['uSrc', 'uSize', 'uZ', 'uMode', 'uFillY', 'uSeed', 'uP', 'uSite', 'uNSite']);
+const cu = loc(cp, ['uSrc', 'uSize', 'uZ', 'uB']);
 const FILL_Y = 0.8; // доля высоты, заполняемая субстратом
 const ru = loc(rp, ['uSrc', 'uSize', 'uTop', 'uRes', 'uShift', 'uPos', 'uFwd', 'uRight', 'uUp', 'uTan', 'uFar']);
 
@@ -172,6 +217,9 @@ const fbo = gl.createFramebuffer();
 let tex = [null, null], cur = 0;
 let X = 0, Y = 0, Z = 0;
 let running = false, need = true, acc = 0, stepCount = 0;
+let sites = [], lastPick = 0; // плодовые тела: {x, y, z, r}
+const CB = 8;            // размер блока грубой карты плотности
+const FRUIT_RATE = 0.2;  // рост плодового тела за шаг, в вокселях
 let yaw = 0.8, pitch = 0.5, zoom = 1, W = 0, H = 0, dpr = 1;
 
 function makeTex(x, y, z) {
@@ -198,6 +246,7 @@ function pass(mode, p) {
   gl.uniform1i(su.uFillY, Math.max(1, Math.round(Y * FILL_Y)));
   gl.uniform1ui(su.uSeed, (Math.random() * 4294967296) >>> 0);
   gl.uniform1f(su.uP, p);
+  if (mode === 4) setSites();
   const dst = tex[1 - cur];
   for (let z = 0; z < Z; z++) {
     gl.framebufferTextureLayer(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, dst, 0, z);
@@ -225,12 +274,109 @@ function generate() {
   const s = $('slice');
   s.max = Y; s.value = Y;
   stepCount = 0; acc = 0; need = true;
+  sites = []; lastPick = 0;
   updateStats();
+}
+
+// режим по температуре: 20–26 рост мицелия, 14–17 плодоношение, иначе покой
+function tempMode() {
+  const t = +$('temp').value;
+  if (t >= 20 && t <= 26) return 'grow';
+  if (t >= 14 && t <= 17) return 'fruit';
+  return 'idle';
+}
+
+function setSites() {
+  const a = new Float32Array(12);
+  sites.forEach((s, i) => { if (i < 3) { a[i * 4] = s.x + 0.5; a[i * 4 + 1] = s.y + 0.5; a[i * 4 + 2] = s.z + 0.5; a[i * 4 + 3] = s.r; } });
+  gl.uniform4fv(su.uSite, a);
+  gl.uniform1i(su.uNSite, Math.min(3, sites.length));
+}
+
+function readLayer(t, z, x0, y0, w, h) {
+  gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
+  gl.framebufferTextureLayer(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, t, 0, z);
+  const buf = new Uint32Array(w * h * 4);
+  gl.readPixels(x0, y0, w, h, gl.RGBA_INTEGER, gl.UNSIGNED_INT, buf);
+  return buf;
+}
+
+// случайный воксель мицелия, который является самым верхним непустым в своей колонке (поверхность сверху)
+function pickVoxel(b) {
+  const x0 = b.x * CB, z0 = b.z * CB;
+  const x1 = Math.min(X, x0 + CB), z1 = Math.min(Z, z0 + CB);
+  const w = x1 - x0;
+  const cand = [];
+  for (let z = z0; z < z1; z++) {
+    const buf = readLayer(tex[cur], z, x0, 0, w, Y);
+    for (let x = x0; x < x1; x++) {
+      for (let y = Y - 1; y >= 0; y--) {
+        const val = buf[(y * w + (x - x0)) * 4];
+        if (val !== 0) { if (val === 2) cand.push([x, y, z]); break; }
+      }
+    }
+  }
+  return cand.length ? cand[(Math.random() * cand.length) | 0] : null;
+}
+
+// выбираем 2–3 точки на поверхности среди самых плотных скоплений мицелия
+function pickSites() {
+  const cw = Math.ceil(X / CB), ch = 1, cd = Math.ceil(Z / CB);
+  const ct = gl.createTexture();
+  gl.bindTexture(gl.TEXTURE_3D, ct);
+  gl.texStorage3D(gl.TEXTURE_3D, 1, gl.RGBA32UI, cw, ch, cd);
+  gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+  gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+  gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
+  gl.viewport(0, 0, cw, ch);
+  gl.useProgram(cp);
+  gl.activeTexture(gl.TEXTURE0);
+  gl.bindTexture(gl.TEXTURE_3D, tex[cur]);
+  gl.uniform1i(cu.uSrc, 0); gl.uniform3i(cu.uSize, X, Y, Z); gl.uniform1i(cu.uB, CB);
+  for (let z = 0; z < cd; z++) {
+    gl.framebufferTextureLayer(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, ct, 0, z);
+    gl.uniform1i(cu.uZ, z);
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+  }
+  const blocks = [];
+  for (let z = 0; z < cd; z++) {
+    const buf = readLayer(ct, z, 0, 0, cw, ch);
+    for (let y = 0; y < ch; y++) for (let x = 0; x < cw; x++) {
+      const i = (y * cw + x) * 4;
+      if (buf[i + 1] > 0) blocks.push({ x, y, z, cnt: buf[i] });
+    }
+  }
+  gl.deleteTexture(ct);
+  blocks.sort((a, b) => b.cnt - a.cnt);
+  const pool = blocks.slice(0, 12);
+  for (let i = pool.length - 1; i > 0; i--) { const j = (Math.random() * (i + 1)) | 0; const t = pool[i]; pool[i] = pool[j]; pool[j] = t; }
+  const want = 2 + (Math.random() < 0.5 ? 1 : 0);
+  const chosen = [];
+  for (const b of pool) {
+    if (chosen.length >= want) break;
+    if (chosen.some((c) => Math.max(Math.abs(c.bx - b.x), Math.abs(c.bz - b.z)) < 2)) continue;
+    const v = pickVoxel(b);
+    if (v) chosen.push({ bx: b.x, bz: b.z, x: v[0], y: v[1], z: v[2], r: 1 });
+  }
+  sites = chosen.map((c) => ({ x: c.x, y: c.y, z: c.z, r: c.r }));
+  need = true;
+}
+
+function fruitStep() {
+  const maxR = Math.max(2, +$('fmax').value || 10);
+  let grew = false;
+  for (const s of sites) if (s.r < maxR) { s.r = Math.min(maxR, s.r + FRUIT_RATE); grew = true; }
+  if (grew) pass(4, 0);
 }
 
 function updateStats() {
   const n = X * Y * Z;
-  $('stats').innerHTML = 'Шаг: ' + stepCount + '<br>Поле: ' + X + '×' + Y + '×' + Z + ' (' + (n / 1e6).toFixed(1) + ' млн вокселей)<br>Рост и отрисовка считаются на GPU';
+  const m = tempMode();
+  const label = m === 'grow' ? 'рост мицелия' : m === 'fruit' ? 'плодоношение' : 'покой';
+  let fr = '';
+  if (sites.length) fr = '<br>Плодовых тел: ' + sites.length + ' (размеры ' + sites.map((s) => s.r.toFixed(1)).join(', ') + ' из ' + (+$('fmax').value || 10) + ')';
+  else if (m === 'fruit') fr = '<br>Ищем места для плодовых тел…';
+  $('stats').innerHTML = 'Режим: ' + label + '<br>Шаг: ' + stepCount + '<br>Поле: ' + X + '×' + Y + '×' + Z + ' (' + (n / 1e6).toFixed(1) + ' млн вокселей)' + fr + '<br>Рост и отрисовка считаются на GPU';
 }
 
 // ---------- отрисовка ----------
@@ -294,6 +440,8 @@ cv.addEventListener('wheel', (e) => {
 $('start').onclick = () => { generate(); running = true; $('pause').textContent = 'Пауза'; };
 $('pause').onclick = () => { running = !running; $('pause').textContent = running ? 'Пауза' : 'Продолжить'; };
 $('slice').oninput = () => { need = true; };
+$('temp').addEventListener('input', () => { $('tv').textContent = String(+$('temp').value); updateStats(); });
+$('fmax').addEventListener('input', updateStats);
 addEventListener('resize', resize);
 
 // при изменении параметров поля сразу пересоздаём вид (с небольшой задержкой)
@@ -322,7 +470,13 @@ function loop(t) {
     // шанс на одного соседа-мицелия за шаг: g/6 (как у прежней модели с точками роста)
     const pg = Math.min(1, Math.max(0, +$('grow').value)) / 6;
     let k = 0;
-    while (acc >= 1 && k < 8) { pass(3, pg); stepCount++; acc--; k++; }
+    const mode = tempMode();
+    if (mode === 'fruit' && !sites.length && performance.now() - lastPick > 1000) { lastPick = performance.now(); pickSites(); }
+    if (mode === 'idle') acc = 0;
+    while (mode !== 'idle' && acc >= 1 && k < 8) {
+      if (mode === 'grow') pass(3, pg); else fruitStep();
+      stepCount++; acc--; k++;
+    }
     if (acc > 8) acc = 0;
     if (k) { need = true; updateStats(); }
   }
