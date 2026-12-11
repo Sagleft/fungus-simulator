@@ -153,6 +153,8 @@ void main() {
           uint qv = at(q);
           if (qv != 2u && qv != 4u) continue;
           uint qg = atG(q);
+          // полупрозрачный мицелий в воздухе касается нетронутого субстрата: может его съесть, и там прорастает белый воксель
+          if (qv == 4u && cur == 1u && rs(p, 20u + uint(k)) < uP * 0.02) { v = 2u; ng = 0u; break; }
           if (qg == 255u) {
             if (cur == 1u && rs(p, 10u + uint(k)) < uP * 0.5) { v = 2u; ng = gOf(-off) + 4u * 32u; break; }
           } else if (qg < 255u && (qg & 31u) != 0u) {
