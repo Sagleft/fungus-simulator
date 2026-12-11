@@ -22,7 +22,7 @@ uniform ivec3 uSize;
 uniform int uZ;
 uniform int uMode;
 uniform int uFillY;
-uniform vec4 uSite[6];
+uniform vec4 uSite[64];
 uniform int uNSite;
 uniform uint uSeed;
 uniform float uP;
@@ -126,10 +126,18 @@ void main() {
       if (cur == 1u && rnd(p) < uP) { v = 2u; ng = 255u; }
     } else if (uMode == 4) {
       v = cur;
-      if (cur == 0u || cur == 2u || cur == 4u) {
-        for (int s = 0; s < 6; s++) {
-          if (s >= uNSite) break;
-          if (inFruit(p, uSite[s])) { v = 3u; ng = 1u + uint(fruitTone(p, uSite[s]) * 200.0); break; }
+      // клетка занята (плодовое тело, субстрат) - гриб в ней не растёт; свободную клетку занимает один из претендентов
+      // порядок перебора случайный в каждой клетке, поэтому соседи конкурируют на равных
+      if ((cur == 0u || cur == 2u || cur == 4u) && uNSite > 0) {
+        int st0 = int(hsh(uint(p.x) * 73856093u ^ uint(p.y) * 19349663u ^ uint(p.z) * 83492791u ^ uSeed) % uint(uNSite));
+        for (int i = 0; i < 64; i++) {
+          if (i >= uNSite) break;
+          int s = (st0 + i) % uNSite;
+          vec4 S = uSite[s];
+          vec3 dq = vec3(p) + 0.5 - S.xyz;
+          float rr = 1.2 * S.w + 1.0;
+          if (abs(dq.x) > rr || abs(dq.z) > rr || dq.y < -1.0 || dq.y > 1.9 * S.w + 1.0) continue;
+          if (inFruit(p, S)) { v = 3u; ng = 1u + uint(fruitTone(p, S) * 200.0); break; }
         }
       }
     } else {
@@ -342,6 +350,7 @@ let X = 0, Y = 0, Z = 0;
 let running = false, need = true, acc = 0, stepCount = 0;
 let sites = [], lastPick = 0; // плодовые тела: {x, y, z, r}
 const CB = 8;            // размер блока грубой карты плотности
+const MAX_SITES = 64;    // максимум плодовых тел (размер массива в шейдере)
 const FRUIT_RATE = 0.2;  // рост плодового тела за шаг, в вокселях
 const FRUIT_MIN = 0.5;  // доля освоенного субстрата, с которой начинается плодоношение
 let cover = 0;           // последняя измеренная доля освоенного субстрата
@@ -420,10 +429,10 @@ function tempMode() {
 }
 
 function setSites() {
-  const a = new Float32Array(24);
-  sites.forEach((s, i) => { if (i < 6) { a[i * 4] = s.x + 0.5; a[i * 4 + 1] = s.y + 0.5; a[i * 4 + 2] = s.z + 0.5; a[i * 4 + 3] = s.r; } });
+  const a = new Float32Array(MAX_SITES * 4);
+  sites.forEach((s, i) => { if (i < MAX_SITES) { a[i * 4] = s.x + 0.5; a[i * 4 + 1] = s.y + 0.5; a[i * 4 + 2] = s.z + 0.5; a[i * 4 + 3] = s.r; } });
   gl.uniform4fv(su.uSite, a);
-  gl.uniform1i(su.uNSite, Math.min(6, sites.length));
+  gl.uniform1i(su.uNSite, Math.min(MAX_SITES, sites.length));
 }
 
 function readLayer(t, z, x0, y0, w, h) {
@@ -434,10 +443,10 @@ function readLayer(t, z, x0, y0, w, h) {
   return buf;
 }
 
-// случайный воксель мицелия, который является самым верхним непустым в своей колонке (поверхность сверху)
-function pickVoxel(b) {
-  const x0 = b.x * CB, z0 = b.z * CB;
-  const x1 = Math.min(X, x0 + CB), z1 = Math.min(Z, z0 + CB);
+// все воксели мицелия, самые верхние непустые в своей колонке (поверхность), в окне 3×3 блока вокруг блока b
+function surfaceVoxels(b) {
+  const x0 = Math.max(0, (b.x - 1) * CB), z0 = Math.max(0, (b.z - 1) * CB);
+  const x1 = Math.min(X, (b.x + 2) * CB), z1 = Math.min(Z, (b.z + 2) * CB);
   const w = x1 - x0;
   const cand = [];
   for (let z = z0; z < z1; z++) {
@@ -449,7 +458,7 @@ function pickVoxel(b) {
       }
     }
   }
-  return cand.length ? cand[(Math.random() * cand.length) | 0] : null;
+  return cand;
 }
 
 // выбираем 4–5 точек на поверхности среди самых плотных скоплений мицелия
@@ -486,31 +495,49 @@ function pickSites() {
   cover = myc + sub > 0 ? myc / (myc + sub) : 0;
   if (cover < FRUIT_MIN) { sites = []; return; }
   blocks.sort((a, b) => b.cnt - a.cnt);
-  const pool = blocks.slice(0, 12);
+  const total = Math.min(MAX_SITES, Math.max(1, Math.round(+$('fcount').value || 1)));
+  const grp = Math.max(1, Math.round(+$('fgrp').value || 1));
+  const nCl = Math.ceil(total / grp);
+  const pool = blocks.slice(0, Math.max(12, nCl * 4));
   for (let i = pool.length - 1; i > 0; i--) { const j = (Math.random() * (i + 1)) | 0; const t = pool[i]; pool[i] = pool[j]; pool[j] = t; }
-  const want = 4 + (Math.random() < 0.5 ? 1 : 0);
-  const chosen = [];
+  const maxR = Math.max(2, +$('fmax').value || 10);
+  const chosen = [], centers = [];
+  let left = total;
+  // полянка: центр в плотном блоке, грибы рядом друг с другом на поверхности мицелия вокруг него
   for (const b of pool) {
-    if (chosen.length >= want) break;
-    if (chosen.some((c) => Math.max(Math.abs(c.bx - b.x), Math.abs(c.bz - b.z)) < 2)) continue;
-    const v = pickVoxel(b);
-    if (v) chosen.push({ bx: b.x, bz: b.z, x: v[0], y: v[1], z: v[2], r: 1 });
+    if (left <= 0) break;
+    if (centers.some((c) => Math.max(Math.abs(c.x - b.x), Math.abs(c.z - b.z)) < 3)) continue;
+    const cand = surfaceVoxels(b);
+    if (!cand.length) continue;
+    centers.push(b);
+    const n = Math.min(grp, left);
+    let got = 0, tries = 0;
+    while (got < n && tries < n * 40) {
+      tries++;
+      const v = cand[(Math.random() * cand.length) | 0];
+      if (chosen.some((c) => (c.x - v[0]) ** 2 + (c.z - v[2]) ** 2 < 6.25)) continue;
+      // у каждого гриба свой предельный размер и своя скорость роста
+      chosen.push({ x: v[0], y: v[1], z: v[2], r: 1, rmax: Math.max(2, maxR * (0.3 + 0.7 * Math.random())), k: 0.7 + 0.6 * Math.random() });
+      got++;
+    }
+    left -= got;
   }
-  sites = chosen.map((c) => ({ x: c.x, y: c.y, z: c.z, r: c.r }));
-  // ресурс мицелия фиксируется в момент выбора мест и дальше только расходуется
-  fruitPool = myc * FRUIT_YIELD;
+  sites = chosen;
+  // ресурс мицелия фиксируется в момент выбора мест и дальше только расходуется; с числом грибов он растёт
+  fruitPool = myc * FRUIT_YIELD * Math.max(1, chosen.length / 5);
   need = true;
 }
 
 const fruitSpent = () => sites.reduce((a, s) => a + fruitVol(s.r), 0);
 
 function fruitStep() {
-  const maxR = Math.max(2, +$('fmax').value || 10);
   let grew = false;
   let spent = fruitSpent();
-  for (const s of sites) {
-    if (s.r >= maxR) continue;
-    const nr = Math.min(maxR, s.r + FRUIT_RATE);
+  const off = (Math.random() * sites.length) | 0; // случайный порядок, чтобы ресурс делился по-честному
+  for (let i = 0; i < sites.length; i++) {
+    const s = sites[(off + i) % sites.length];
+    if (s.r >= s.rmax) continue;
+    const nr = Math.min(s.rmax, s.r + FRUIT_RATE * s.k);
     const dv = fruitVol(nr) - fruitVol(s.r);
     if (spent + dv > fruitPool) continue; // ресурса не хватает на рост
     s.r = nr; spent += dv; grew = true;
@@ -523,7 +550,7 @@ function updateStats() {
   const m = tempMode();
   const label = m === 'grow' ? 'рост мицелия' : m === 'fruit' ? 'плодоношение' : 'покой';
   let fr = '';
-  if (sites.length) fr = '<br>Плодовых тел: ' + sites.length + ' (размеры ' + sites.map((s) => s.r.toFixed(1)).join(', ') + ' из ' + (+$('fmax').value || 10) + ')' + '<br>Ресурс мицелия: ' + Math.max(0, Math.round((1 - fruitSpent() / Math.max(1, fruitPool)) * 100)) + '% осталось';
+  if (sites.length) fr = '<br>Плодовых тел: ' + sites.length + ' (размер ' + Math.min(...sites.map((s) => s.r)).toFixed(1) + '–' + Math.max(...sites.map((s) => s.r)).toFixed(1) + ', предел ' + Math.min(...sites.map((s) => s.rmax)).toFixed(1) + '–' + Math.max(...sites.map((s) => s.rmax)).toFixed(1) + ')' + '<br>Ресурс мицелия: ' + Math.max(0, Math.round((1 - fruitSpent() / Math.max(1, fruitPool)) * 100)) + '% осталось';
   else if (m === 'fruit') fr = cover > 0 && cover < FRUIT_MIN ? '<br>Ждём освоения субстрата: ' + Math.round(cover * 100) + '% из ' + Math.round(FRUIT_MIN * 100) + '%' : '<br>Ищем места для плодовых тел…';
   $('stats').innerHTML = 'Режим: ' + label + '<br>Шаг: ' + stepCount + '<br>Поле: ' + X + '×' + Y + '×' + Z + ' (' + (n / 1e6).toFixed(1) + ' млн вокселей)' + fr + '<br>Рост и отрисовка считаются на GPU';
 }
