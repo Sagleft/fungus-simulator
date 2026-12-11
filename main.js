@@ -229,7 +229,6 @@ const sp = program(SIM_FS), rp = program(RENDER_FS), cp = program(COARSE_FS);
 const loc = (p, names) => { const o = {}; for (const n of names) o[n] = gl.getUniformLocation(p, n); return o; };
 const su = loc(sp, ['uSrc', 'uSize', 'uZ', 'uMode', 'uFillY', 'uSeed', 'uP', 'uSite', 'uNSite', 'uBump', 'uScale']);
 const cu = loc(cp, ['uSrc', 'uSize', 'uZ', 'uB']);
-const FILL_Y = 0.75; // средняя доля высоты, заполняемая субстратом
 const BUMP = 0.12;   // амплитуда неровности поверхности, доля высоты
 const BUMP_SCALE = 0.25; // размер неровностей, доля максимального размера поля
 const ru = loc(rp, ['uSrc', 'uSize', 'uTop', 'uRes', 'uShift', 'uPos', 'uFwd', 'uRight', 'uUp', 'uTan', 'uFar']);
@@ -267,10 +266,13 @@ function pass(mode, p) {
   gl.uniform1i(su.uSrc, 0);
   gl.uniform3i(su.uSize, X, Y, Z);
   gl.uniform1i(su.uMode, mode);
-  gl.uniform1i(su.uFillY, Math.max(1, Math.round(Y * FILL_Y)));
+  // отступ сверху: пустая доля высоты над самым высоким холмом; средняя высота = верх - амплитуда
+  const topPct = Math.min(95, Math.max(0, +$('top').value || 0));
+  const amp = Y * BUMP;
+  gl.uniform1i(su.uFillY, Math.max(1, Math.round(Y * (1 - topPct / 100) - amp)));
   gl.uniform1ui(su.uSeed, (Math.random() * 4294967296) >>> 0);
   gl.uniform1f(su.uP, p);
-  gl.uniform1f(su.uBump, Y * BUMP);
+  gl.uniform1f(su.uBump, amp);
   gl.uniform1f(su.uScale, Math.max(4, Math.max(X, Z) * BUMP_SCALE));
   if (mode === 4) setSites();
   const dst = tex[1 - cur];
@@ -494,7 +496,7 @@ function scheduleRegen() {
     generate();
   }, 250);
 }
-for (const id of ['sx', 'sy', 'sz', 'dens', 'smooth', 'seed']) {
+for (const id of ['sx', 'sy', 'sz', 'dens', 'top', 'smooth', 'seed']) {
   $(id).addEventListener('input', scheduleRegen);
   $(id).addEventListener('change', scheduleRegen);
 }
