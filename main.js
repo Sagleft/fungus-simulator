@@ -21,6 +21,7 @@ uniform usampler3D uSrc;
 uniform ivec3 uSize;
 uniform int uZ;
 uniform int uMode;
+uniform int uFillY;
 uniform uint uSeed;
 uniform float uP;
 out uvec4 o;
@@ -39,7 +40,7 @@ void main() {
   ivec3 p = ivec3(ivec2(gl_FragCoord.xy), uZ);
   uint v = 0u;
   if (uMode == 0) {
-    v = rnd(p) < uP ? 1u : 0u;
+    v = (p.y < uFillY && rnd(p) < uP) ? 1u : 0u;
   } else {
     uint cur = at(p);
     uint a = at(p + ivec3(1,0,0)), b = at(p - ivec3(1,0,0));
@@ -132,7 +133,8 @@ function program(fs) {
 }
 const sp = program(SIM_FS), rp = program(RENDER_FS);
 const loc = (p, names) => { const o = {}; for (const n of names) o[n] = gl.getUniformLocation(p, n); return o; };
-const su = loc(sp, ['uSrc', 'uSize', 'uZ', 'uMode', 'uSeed', 'uP']);
+const su = loc(sp, ['uSrc', 'uSize', 'uZ', 'uMode', 'uFillY', 'uSeed', 'uP']);
+const FILL_Y = 0.8; // доля высоты, заполняемая субстратом
 const ru = loc(rp, ['uSrc', 'uSize', 'uTop', 'uRes', 'uShift', 'uPos', 'uFwd', 'uRight', 'uUp', 'uTan', 'uFar']);
 
 // ---------- состояние ----------
@@ -163,6 +165,7 @@ function pass(mode, p) {
   gl.uniform1i(su.uSrc, 0);
   gl.uniform3i(su.uSize, X, Y, Z);
   gl.uniform1i(su.uMode, mode);
+  gl.uniform1i(su.uFillY, Math.max(1, Math.round(Y * FILL_Y)));
   gl.uniform1ui(su.uSeed, (Math.random() * 4294967296) >>> 0);
   gl.uniform1f(su.uP, p);
   const dst = tex[1 - cur];
