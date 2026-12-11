@@ -51,7 +51,7 @@ function generate() {
     const j = Math.floor(Math.random() * (i + 1));
     const t = subs[i]; subs[i] = subs[j]; subs[j] = t;
   }
-  const seeds = Math.min(subs.length, Math.round(N * +$('seed').value / 100));
+  const seeds = Math.min(subs.length, Math.round(subs.length * +$('seed').value / 100));
   active = [];
   for (let k = 0; k < seeds; k++) { grid[subs[k]] = MYC; active.push(subs[k]); }
 
