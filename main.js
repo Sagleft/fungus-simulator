@@ -13,7 +13,7 @@ void main() {
   gl_Position = vec4(p * 2.0 - 1.0, 0.0, 1.0);
 }`;
 
-// Клеточный автомат на GPU. 0 воздух, 1 субстрат, 2 мицелий.
+// Клеточный автомат на GPU. 0 воздух, 1 субстрат, 2 мицелий, 3 плодовое тело, 4 мицелий в воздухе.
 // mode 0: шум, 1: сглаживание, 2: посев зёрен, 3: шаг роста
 const SIM_FS = `#version 300 es
 precision highp float; precision highp int; precision highp usampler3D;
@@ -114,7 +114,7 @@ void main() {
       if (cur == 1u && rnd(p) < uP) { v = 2u; ng = 255u; }
     } else if (uMode == 4) {
       v = cur;
-      if (cur == 0u || cur == 2u) {
+      if (cur == 0u || cur == 2u || cur == 4u) {
         for (int s = 0; s < 6; s++) {
           if (s >= uNSite) break;
           if (inFruit(p, uSite[s])) { v = 3u; break; }
@@ -130,7 +130,8 @@ void main() {
           if (k == 13) continue;
           ivec3 off = ivec3(k % 3 - 1, (k / 3) % 3 - 1, k / 9 - 1);
           ivec3 q = p + off;
-          if (at(q) != 2u) continue;
+          uint qv = at(q);
+          if (qv != 2u && qv != 4u) continue;
           uint qg = atG(q);
           if (qg == 255u) {
             if (cur == 1u && rs(p, 10u + uint(k)) < uP * 0.5) { v = 2u; ng = gOf(-off) + 4u * 32u; break; }
@@ -142,7 +143,7 @@ void main() {
               uint qb = qg >> 5;
               bool up = dq.y > 0;
               if (q + dq == p && (cur == 1u || ((!up || qb > 0u) && rs(q, 11u) < 0.5))) {
-                v = 2u;
+                v = cur == 0u ? 4u : 2u; // 4 - мицелий, выросший в воздухе (рисуется полупрозрачным)
                 uint nb = cur == 1u ? 4u : (up ? qb - 1u : qb);
                 ng = (cur == 1u || rs(p, 9u) < 0.9) ? gOf(dq) + nb * 32u : 0u;
                 break;
@@ -150,7 +151,7 @@ void main() {
             }
           }
         }
-      } else if (cur == 2u && g < 255u && (g & 31u) != 0u) {
+      } else if ((cur == 2u || cur == 4u) && g < 255u && (g & 31u) != 0u) {
         if (rs(p, 4u) < pAdv) {
           ivec3 dd = tipDir(p, g);
           uint tv = at(p + dd);
@@ -185,6 +186,16 @@ uint hsh(uint x) {
   x ^= x >> 16; x *= 0x7feb352du; x ^= x >> 15; x *= 0x846ca68bu; x ^= x >> 16; return x;
 }
 float gHit = 1e30;
+vec3 shade(uint v, ivec3 c, int axis, ivec3 st, float th) {
+  vec3 n = vec3(0.0);
+  n[axis] = -float(st[axis]);
+  float lit = 0.55 + 0.45 * (dot(n, normalize(vec3(0.4, 0.9, 0.6))) * 0.5 + 0.5);
+  float r = float(hsh(uint(c.x) + hsh(uint(c.y) + hsh(uint(c.z)))) >> 8) * (1.0 / 16777216.0);
+  vec3 base = v == 3u ? vec3(0.85, 0.48, 0.20) : ((v == 2u || v == 4u) ? vec3(0.96, 0.96, 0.91) : vec3(0.30, 0.21, 0.14));
+  base *= 0.9 + 0.2 * r;
+  float f = clamp(th / uFar, 0.0, 1.0);
+  return base * lit * (1.0 - 0.5 * f);
+}
 void voxel() {
   vec3 bg = vec3(0.078, 0.086, 0.102);
   vec2 uv = (gl_FragCoord.xy - vec2(uRes.x * 0.5 + uShift, uRes.y * 0.5)) / (uRes.y * 0.5);
@@ -208,25 +219,27 @@ void voxel() {
   vec3 tm = (nb - uPos) * inv;
   uint v = 0u;
   float th = t;
+  vec3 accC = vec3(0.0);
+  float T = 1.0; // оставшаяся прозрачность вдоль луча
   int maxS = uSize.x + uSize.y + uSize.z + 4;
   for (int i = 0; i < maxS; i++) {
     v = texelFetch(uSrc, c, 0).r;
+    if (v == 4u) {
+      // полупрозрачный мицелий в воздухе: копим цвет и идём дальше
+      accC += T * 0.3 * shade(v, c, axis, st, th);
+      T *= 0.7;
+      v = 0u;
+      if (T < 0.03) break;
+    }
     if (v != 0u) break;
     if (tm.x < tm.y && tm.x < tm.z) { th = tm.x; tm.x += td.x; c.x += st.x; axis = 0; }
     else if (tm.y < tm.z)           { th = tm.y; tm.y += td.y; c.y += st.y; axis = 1; }
     else                            { th = tm.z; tm.z += td.z; c.z += st.z; axis = 2; }
     if (c.x < 0 || c.y < 0 || c.z < 0 || c.x >= uSize.x || c.y >= uTop || c.z >= uSize.z) { v = 0u; break; }
   }
-  if (v == 0u) { o = vec4(bg, 1.0); return; }
+  if (v == 0u) { o = vec4(accC + T * bg, 1.0); return; }
   gHit = th;
-  vec3 n = vec3(0.0);
-  n[axis] = -float(st[axis]);
-  float lit = 0.55 + 0.45 * (dot(n, normalize(vec3(0.4, 0.9, 0.6))) * 0.5 + 0.5);
-  float r = float(hsh(uint(c.x) + hsh(uint(c.y) + hsh(uint(c.z)))) >> 8) * (1.0 / 16777216.0);
-  vec3 base = v == 3u ? vec3(0.85, 0.48, 0.20) : (v == 2u ? vec3(0.96, 0.96, 0.91) : vec3(0.30, 0.21, 0.14));
-  base *= 0.9 + 0.2 * r;
-  float f = clamp(th / uFar, 0.0, 1.0);
-  o = vec4(base * lit * (1.0 - 0.5 * f), 1.0);
+  o = vec4(accC + T * shade(v, c, axis, st, th), 1.0);
 }
 
 // белая рамка контейнера: рёбра полного поля, закрываются вокселями впереди
