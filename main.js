@@ -1,165 +1,244 @@
 (function () {
 'use strict';
-const AIR = 0, SUB = 1, MYC = 2;
 const $ = (id) => document.getElementById(id);
-const cv = $('view'), ctx = cv.getContext('2d');
-const dirs = [[1,0,0],[-1,0,0],[0,1,0],[0,-1,0],[0,0,1],[0,0,-1]];
+const cv = $('view');
+const gl = cv.getContext('webgl2', { antialias: false, alpha: false });
+if (!gl) { $('stats').textContent = 'Нужен браузер с поддержкой WebGL2'; return; }
+const MAXT = gl.getParameter(gl.MAX_3D_TEXTURE_SIZE);
 
-let W = 0, H = 0, need = true;
-let X = 0, Y = 0, Z = 0, grid, active = [];
-let running = false, dirty = false, acc = 0, stepCount = 0;
-let yaw = 0.8, pitch = 0.5, dist = 100, zoom = 1;
-// список видимых вокселей
-let vx = new Float32Array(0), vy = vx, vz = vx, vt = new Uint8Array(0), nv = 0;
+// ---------- шейдеры ----------
+const VS = `#version 300 es
+void main() {
+  vec2 p = vec2(float((gl_VertexID << 1) & 2), float(gl_VertexID & 2));
+  gl_Position = vec4(p * 2.0 - 1.0, 0.0, 1.0);
+}`;
 
-const idx = (x, y, z) => x + X * (y + Y * z);
-
-function resize() {
-  const r = window.devicePixelRatio || 1;
-  W = innerWidth; H = innerHeight;
-  cv.width = W * r; cv.height = H * r;
-  cv.style.width = W + 'px'; cv.style.height = H + 'px';
-  ctx.setTransform(r, 0, 0, r, 0, 0);
-  need = true;
+// Клеточный автомат на GPU. 0 воздух, 1 субстрат, 2 мицелий.
+// mode 0: шум, 1: сглаживание, 2: посев зёрен, 3: шаг роста
+const SIM_FS = `#version 300 es
+precision highp float; precision highp int; precision highp usampler3D;
+uniform usampler3D uSrc;
+uniform ivec3 uSize;
+uniform int uZ;
+uniform int uMode;
+uniform uint uSeed;
+uniform float uP;
+out uvec4 o;
+uint hsh(uint x) {
+  x ^= x >> 16; x *= 0x7feb352du; x ^= x >> 15; x *= 0x846ca68bu; x ^= x >> 16; return x;
 }
+float rnd(ivec3 p) {
+  uint h = hsh(uint(p.x) + hsh(uint(p.y) + hsh(uint(p.z) + uSeed)));
+  return float(h >> 8) * (1.0 / 16777216.0);
+}
+uint at(ivec3 p) {
+  if (p.x < 0 || p.y < 0 || p.z < 0 || p.x >= uSize.x || p.y >= uSize.y || p.z >= uSize.z) return 0u;
+  return texelFetch(uSrc, p, 0).r;
+}
+void main() {
+  ivec3 p = ivec3(ivec2(gl_FragCoord.xy), uZ);
+  uint v = 0u;
+  if (uMode == 0) {
+    v = rnd(p) < uP ? 1u : 0u;
+  } else {
+    uint cur = at(p);
+    uint a = at(p + ivec3(1,0,0)), b = at(p - ivec3(1,0,0));
+    uint c = at(p + ivec3(0,1,0)), d = at(p - ivec3(0,1,0));
+    uint e = at(p + ivec3(0,0,1)), f = at(p - ivec3(0,0,1));
+    if (uMode == 1) {
+      int n = int(a == 1u) + int(b == 1u) + int(c == 1u) + int(d == 1u) + int(e == 1u) + int(f == 1u);
+      v = n > 3 ? 1u : (n < 3 ? 0u : cur);
+    } else if (uMode == 2) {
+      v = (cur == 1u && rnd(p) < uP) ? 2u : cur;
+    } else {
+      int n = int(a == 2u) + int(b == 2u) + int(c == 2u) + int(d == 2u) + int(e == 2u) + int(f == 2u);
+      v = cur;
+      if (cur == 1u && n > 0 && rnd(p) < 1.0 - pow(1.0 - uP, float(n))) v = 2u;
+    }
+  }
+  o = uvec4(v, 0u, 0u, 0u);
+}`;
+
+// Трассировка лучей по вокселям (DDA), первый непустой воксель непрозрачен
+const RENDER_FS = `#version 300 es
+precision highp float; precision highp int; precision highp usampler3D;
+uniform usampler3D uSrc;
+uniform ivec3 uSize;
+uniform int uTop;
+uniform vec2 uRes;
+uniform float uShift;
+uniform vec3 uPos, uFwd, uRight, uUp;
+uniform float uTan, uFar;
+out vec4 o;
+uint hsh(uint x) {
+  x ^= x >> 16; x *= 0x7feb352du; x ^= x >> 15; x *= 0x846ca68bu; x ^= x >> 16; return x;
+}
+void main() {
+  vec3 bg = vec3(0.078, 0.086, 0.102);
+  vec2 uv = (gl_FragCoord.xy - vec2(uRes.x * 0.5 + uShift, uRes.y * 0.5)) / (uRes.y * 0.5);
+  vec3 d = normalize(uFwd + (uv.x * uRight + uv.y * uUp) * uTan);
+  d = vec3(abs(d.x) < 1e-5 ? 1e-5 : d.x, abs(d.y) < 1e-5 ? 1e-5 : d.y, abs(d.z) < 1e-5 ? 1e-5 : d.z);
+  vec3 inv = 1.0 / d;
+  vec3 bmax = vec3(float(uSize.x), float(uTop), float(uSize.z));
+  vec3 t1 = (vec3(0.0) - uPos) * inv, t2 = (bmax - uPos) * inv;
+  vec3 tn = min(t1, t2), tf = max(t1, t2);
+  float tmin = max(max(tn.x, tn.y), tn.z);
+  float tmax = min(min(tf.x, tf.y), tf.z);
+  if (tmax <= max(tmin, 0.0)) { o = vec4(bg, 1.0); return; }
+  int axis = 1;
+  if (tmin > 0.0) axis = (tn.x >= tn.y && tn.x >= tn.z) ? 0 : (tn.y >= tn.z ? 1 : 2);
+  float t = max(tmin, 0.0);
+  vec3 p = uPos + d * (t + 1e-3);
+  ivec3 c = clamp(ivec3(floor(p)), ivec3(0), ivec3(uSize.x - 1, uTop - 1, uSize.z - 1));
+  ivec3 st = ivec3(sign(d));
+  vec3 td = abs(inv);
+  vec3 nb = vec3(c) + vec3(greaterThan(d, vec3(0.0)));
+  vec3 tm = (nb - uPos) * inv;
+  uint v = 0u;
+  float th = t;
+  int maxS = uSize.x + uSize.y + uSize.z + 4;
+  for (int i = 0; i < maxS; i++) {
+    v = texelFetch(uSrc, c, 0).r;
+    if (v != 0u) break;
+    if (tm.x < tm.y && tm.x < tm.z) { th = tm.x; tm.x += td.x; c.x += st.x; axis = 0; }
+    else if (tm.y < tm.z)           { th = tm.y; tm.y += td.y; c.y += st.y; axis = 1; }
+    else                            { th = tm.z; tm.z += td.z; c.z += st.z; axis = 2; }
+    if (c.x < 0 || c.y < 0 || c.z < 0 || c.x >= uSize.x || c.y >= uTop || c.z >= uSize.z) { v = 0u; break; }
+  }
+  if (v == 0u) { o = vec4(bg, 1.0); return; }
+  vec3 n = vec3(0.0);
+  n[axis] = -float(st[axis]);
+  float lit = 0.55 + 0.45 * (dot(n, normalize(vec3(0.4, 0.9, 0.6))) * 0.5 + 0.5);
+  float r = float(hsh(uint(c.x) + hsh(uint(c.y) + hsh(uint(c.z)))) >> 8) * (1.0 / 16777216.0);
+  vec3 base = v == 2u ? vec3(0.96, 0.96, 0.91) : vec3(0.30, 0.21, 0.14);
+  base *= 0.9 + 0.2 * r;
+  float f = clamp(th / uFar, 0.0, 1.0);
+  o = vec4(base * lit * (1.0 - 0.5 * f), 1.0);
+}`;
+
+function program(fs) {
+  const mk = (type, src) => {
+    const s = gl.createShader(type);
+    gl.shaderSource(s, src); gl.compileShader(s);
+    if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(s));
+    return s;
+  };
+  const p = gl.createProgram();
+  gl.attachShader(p, mk(gl.VERTEX_SHADER, VS));
+  gl.attachShader(p, mk(gl.FRAGMENT_SHADER, fs));
+  gl.linkProgram(p);
+  if (!gl.getProgramParameter(p, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(p));
+  return p;
+}
+const sp = program(SIM_FS), rp = program(RENDER_FS);
+const loc = (p, names) => { const o = {}; for (const n of names) o[n] = gl.getUniformLocation(p, n); return o; };
+const su = loc(sp, ['uSrc', 'uSize', 'uZ', 'uMode', 'uSeed', 'uP']);
+const ru = loc(rp, ['uSrc', 'uSize', 'uTop', 'uRes', 'uShift', 'uPos', 'uFwd', 'uRight', 'uUp', 'uTan', 'uFar']);
+
+// ---------- состояние ----------
+const fbo = gl.createFramebuffer();
+let tex = [null, null], cur = 0;
+let X = 0, Y = 0, Z = 0;
+let running = false, need = true, acc = 0, stepCount = 0;
+let yaw = 0.8, pitch = 0.5, zoom = 1, W = 0, H = 0, dpr = 1;
+
+function makeTex(x, y, z) {
+  const t = gl.createTexture();
+  gl.bindTexture(gl.TEXTURE_3D, t);
+  gl.texStorage3D(gl.TEXTURE_3D, 1, gl.R8UI, x, y, z);
+  gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+  gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+  gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+  gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+  gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_WRAP_R, gl.CLAMP_TO_EDGE);
+  return t;
+}
+
+function pass(mode, p) {
+  gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
+  gl.viewport(0, 0, X, Y);
+  gl.useProgram(sp);
+  gl.activeTexture(gl.TEXTURE0);
+  gl.bindTexture(gl.TEXTURE_3D, tex[cur]);
+  gl.uniform1i(su.uSrc, 0);
+  gl.uniform3i(su.uSize, X, Y, Z);
+  gl.uniform1i(su.uMode, mode);
+  gl.uniform1ui(su.uSeed, (Math.random() * 4294967296) >>> 0);
+  gl.uniform1f(su.uP, p);
+  const dst = tex[1 - cur];
+  for (let z = 0; z < Z; z++) {
+    gl.framebufferTextureLayer(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, dst, 0, z);
+    gl.uniform1i(su.uZ, z);
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+  }
+  cur = 1 - cur;
+}
+
+const clampSize = (v) => Math.min(MAXT, Math.max(4, Math.round(v) || 4));
 
 function generate() {
-  X = +$('sx').value; Y = +$('sy').value; Z = +$('sz').value;
-  const dens = +$('dens').value;
-  const N = X * Y * Z;
-  grid = new Uint8Array(N);
-  for (let i = 0; i < N; i++) grid[i] = Math.random() < dens ? SUB : AIR;
-
-  const passes = +$('smooth').value;
-  for (let p = 0; p < passes; p++) {
-    const next = new Uint8Array(N);
-    for (let z = 0; z < Z; z++) for (let y = 0; y < Y; y++) for (let x = 0; x < X; x++) {
-      let c = 0;
-      for (const d of dirs) {
-        const nx = x + d[0], ny = y + d[1], nz = z + d[2];
-        if (nx >= 0 && ny >= 0 && nz >= 0 && nx < X && ny < Y && nz < Z && grid[idx(nx, ny, nz)] === SUB) c++;
-      }
-      const i = idx(x, y, z);
-      next[i] = c > 3 ? SUB : c < 3 ? AIR : grid[i];
-    }
-    grid = next;
+  const nx = clampSize(+$('sx').value), ny = clampSize(+$('sy').value), nz = clampSize(+$('sz').value);
+  if (nx !== X || ny !== Y || nz !== Z || !tex[0]) {
+    if (tex[0]) { gl.deleteTexture(tex[0]); gl.deleteTexture(tex[1]); }
+    X = nx; Y = ny; Z = nz;
+    tex = [makeTex(X, Y, Z), makeTex(X, Y, Z)];
+    cur = 0;
   }
-
-  const subs = [];
-  for (let i = 0; i < N; i++) if (grid[i] === SUB) subs.push(i);
-  for (let i = subs.length - 1; i > 0; i--) {
-    const j = Math.floor(Math.random() * (i + 1));
-    const t = subs[i]; subs[i] = subs[j]; subs[j] = t;
-  }
-  const seeds = Math.min(subs.length, Math.round(subs.length * +$('seed').value / 100));
-  active = [];
-  for (let k = 0; k < seeds; k++) { grid[subs[k]] = MYC; active.push(subs[k]); }
-
+  pass(0, Math.min(1, Math.max(0, +$('dens').value)));
+  const passes = +$('smooth').value | 0;
+  for (let i = 0; i < passes; i++) pass(1, 0);
+  // доля зёрен считается от объёма субстрата
+  pass(2, Math.min(1, Math.max(0, +$('seed').value / 100)));
   const s = $('slice');
   s.max = Y; s.value = Y;
-  dist = Math.max(X, Y, Z) * 2.4;
-  stepCount = 0;
-  dirty = true;
+  stepCount = 0; acc = 0; need = true;
+  updateStats();
 }
 
-// собираем воксели, у которых есть сосед-воздух, граница или срез
-function rebuild() {
-  const top = +$('slice').value;
-  const cap = X * Y * Z;
-  if (vx.length < cap) { vx = new Float32Array(cap); vy = new Float32Array(cap); vz = new Float32Array(cap); vt = new Uint8Array(cap); }
-  nv = 0;
-  let s = 0, m = 0;
-  const open = (x, y, z) => x < 0 || y < 0 || z < 0 || x >= X || y >= Y || z >= Z || y >= top || grid[idx(x, y, z)] === AIR;
-  for (let z = 0; z < Z; z++) for (let y = 0; y < Y; y++) for (let x = 0; x < X; x++) {
-    const v = grid[idx(x, y, z)];
-    if (v === AIR) continue;
-    if (v === SUB) s++; else m++;
-    if (y >= top) continue;
-    let vis = false;
-    for (const d of dirs) if (open(x + d[0], y + d[1], z + d[2])) { vis = true; break; }
-    if (!vis) continue;
-    vx[nv] = x - X / 2 + 0.5; vy[nv] = y - Y / 2 + 0.5; vz[nv] = z - Z / 2 + 0.5; vt[nv] = v; nv++;
-  }
-  $('stats').innerHTML = 'Шаг: ' + stepCount + '<br>Мицелий: ' + m + '<br>Субстрат: ' + s + '<br>Активных точек роста: ' + active.length;
-  need = true;
-}
-
-function step() {
-  const g = +$('grow').value;
-  let changed = false;
-  for (let i = active.length - 1; i >= 0; i--) {
-    if (i >= active.length) continue;
-    const v = active[i];
-    const x = v % X, y = Math.floor(v / X) % Y, z = Math.floor(v / (X * Y));
-    let free = false;
-    for (const d of dirs) {
-      const nx = x + d[0], ny = y + d[1], nz = z + d[2];
-      if (nx >= 0 && ny >= 0 && nz >= 0 && nx < X && ny < Y && nz < Z && grid[idx(nx, ny, nz)] === SUB) { free = true; break; }
-    }
-    if (!free) { active[i] = active[active.length - 1]; active.pop(); continue; }
-    if (Math.random() > g) continue;
-    const d = dirs[Math.floor(Math.random() * 6)];
-    const nx = x + d[0], ny = y + d[1], nz = z + d[2];
-    if (nx < 0 || ny < 0 || nz < 0 || nx >= X || ny >= Y || nz >= Z) continue;
-    const ni = idx(nx, ny, nz);
-    if (grid[ni] === SUB) { grid[ni] = MYC; active.push(ni); changed = true; }
-  }
-  stepCount++;
-  if (changed) dirty = true;
-  else if (!active.length) { running = false; dirty = true; }
+function updateStats() {
+  const n = X * Y * Z;
+  $('stats').innerHTML = 'Шаг: ' + stepCount + '<br>Поле: ' + X + '×' + Y + '×' + Z + ' (' + (n / 1e6).toFixed(1) + ' млн вокселей)<br>Рост и отрисовка считаются на GPU';
 }
 
 // ---------- отрисовка ----------
-let dep = new Float32Array(0), sxA = dep, syA = dep, szA = dep, order = [];
-
-function project(x, y, z, cy, sy, cp, sp) {
-  const x1 = x * cy - z * sy, z1 = x * sy + z * cy;
-  const y2 = y * cp - z1 * sp, z2 = y * sp + z1 * cp;
-  return [x1, y2, z2 + dist];
+function resize() {
+  dpr = Math.min(window.devicePixelRatio || 1, 1.5);
+  W = Math.floor(innerWidth * dpr); H = Math.floor(innerHeight * dpr);
+  cv.width = W; cv.height = H;
+  cv.style.width = innerWidth + 'px'; cv.style.height = innerHeight + 'px';
+  need = true;
 }
 
 function render() {
-  ctx.fillStyle = '#14161a';
-  ctx.fillRect(0, 0, W, H);
-  if (!nv) return;
-  const f = Math.min(W, H) * 1.1 * zoom;
-  const cx = W / 2 + 120, cyy = H / 2;
-  const cy = Math.cos(yaw), sy = Math.sin(yaw), cp = Math.cos(pitch), sp = Math.sin(pitch);
-
-  if (dep.length < nv) { dep = new Float32Array(vx.length); sxA = new Float32Array(vx.length); syA = new Float32Array(vx.length); szA = new Float32Array(vx.length); }
-  for (let i = 0; i < nv; i++) {
-    const x1 = vx[i] * cy - vz[i] * sy, z1 = vx[i] * sy + vz[i] * cy;
-    const y2 = vy[i] * cp - z1 * sp, z2 = vy[i] * sp + z1 * cp + dist;
-    dep[i] = z2;
-    const k = f / z2;
-    sxA[i] = cx + x1 * k; syA[i] = cyy - y2 * k; szA[i] = k;
-  }
-  order.length = nv;
-  for (let i = 0; i < nv; i++) order[i] = i;
-  order.sort((a, b) => dep[b] - dep[a]);
-
-  // рамка поля
-  ctx.strokeStyle = '#555a66'; ctx.lineWidth = 1; ctx.beginPath();
-  const hx = X / 2, hy = Y / 2, hz = Z / 2;
-  const c = [];
-  for (let i = 0; i < 8; i++) {
-    const p = project((i & 1 ? hx : -hx), (i & 2 ? hy : -hy), (i & 4 ? hz : -hz), cy, sy, cp, sp);
-    c.push([cx + p[0] * f / p[2], cyy - p[1] * f / p[2]]);
-  }
-  const edges = [[0,1],[2,3],[4,5],[6,7],[0,2],[1,3],[4,6],[5,7],[0,4],[1,5],[2,6],[3,7]];
-  for (const e of edges) { ctx.moveTo(c[e[0]][0], c[e[0]][1]); ctx.lineTo(c[e[1]][0], c[e[1]][1]); }
-  ctx.stroke();
-
-  const near = dist - Math.max(X, Y, Z), span = Math.max(X, Y, Z) * 1.8;
-  for (let n = 0; n < nv; n++) {
-    const i = order[n];
-    const t = Math.min(1, Math.max(0, (dep[i] - near) / span));
-    const b = 1 - 0.55 * t;
-    const s = szA[i] * 1.05;
-    if (vt[i] === MYC) { const v = Math.round(250 * b); ctx.fillStyle = 'rgb(' + v + ',' + v + ',' + Math.round(v * 0.95) + ')'; }
-    else { ctx.fillStyle = 'rgb(' + Math.round(70 * b) + ',' + Math.round(50 * b) + ',' + Math.round(32 * b) + ')'; }
-    ctx.fillRect(sxA[i] - s / 2, syA[i] - s / 2, s, s);
-  }
+  gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+  gl.viewport(0, 0, W, H);
+  gl.useProgram(rp);
+  gl.activeTexture(gl.TEXTURE0);
+  gl.bindTexture(gl.TEXTURE_3D, tex[cur]);
+  const M = Math.max(X, Y, Z);
+  const dist = M * 2.2 / zoom;
+  const cp = Math.cos(pitch), sp_ = Math.sin(pitch), cyw = Math.cos(yaw), syw = Math.sin(yaw);
+  const center = [X / 2, Y / 2, Z / 2];
+  const pos = [center[0] + dist * cp * syw, center[1] + dist * sp_, center[2] + dist * cp * cyw];
+  let fwd = [center[0] - pos[0], center[1] - pos[1], center[2] - pos[2]];
+  const fl = Math.hypot(fwd[0], fwd[1], fwd[2]); fwd = fwd.map((v) => v / fl);
+  // right = normalize(cross(fwd, up(0,1,0)))
+  let right = [-fwd[2], 0, fwd[0]];
+  const rl = Math.hypot(right[0], right[1], right[2]); right = right.map((v) => v / rl);
+  const up = [right[1] * fwd[2] - right[2] * fwd[1], right[2] * fwd[0] - right[0] * fwd[2], right[0] * fwd[1] - right[1] * fwd[0]];
+  // right x fwd даёт направление вверх
+  gl.uniform1i(ru.uSrc, 0);
+  gl.uniform3i(ru.uSize, X, Y, Z);
+  gl.uniform1i(ru.uTop, Math.min(Y, Math.max(1, +$('slice').value | 0)));
+  gl.uniform2f(ru.uRes, W, H);
+  gl.uniform1f(ru.uShift, innerWidth > 700 ? 130 * dpr : 0);
+  gl.uniform3f(ru.uPos, pos[0], pos[1], pos[2]);
+  gl.uniform3f(ru.uFwd, fwd[0], fwd[1], fwd[2]);
+  gl.uniform3f(ru.uRight, right[0], right[1], right[2]);
+  gl.uniform3f(ru.uUp, up[0], up[1], up[2]);
+  gl.uniform1f(ru.uTan, 0.7);
+  gl.uniform1f(ru.uFar, dist + M * 0.9);
+  gl.drawArrays(gl.TRIANGLES, 0, 3);
 }
 
 // ---------- ввод ----------
@@ -168,40 +247,37 @@ cv.addEventListener('pointerdown', (e) => { drag = true; lx = e.clientX; ly = e.
 cv.addEventListener('pointerup', () => { drag = false; });
 cv.addEventListener('pointermove', (e) => {
   if (!drag) return;
-  yaw += (e.clientX - lx) * 0.008;
+  yaw -= (e.clientX - lx) * 0.008;
   pitch += (e.clientY - ly) * 0.008;
-  pitch = Math.max(-1.55, Math.min(1.55, pitch));
+  pitch = Math.max(-1.5, Math.min(1.5, pitch));
   lx = e.clientX; ly = e.clientY; need = true;
 });
 cv.addEventListener('wheel', (e) => {
   e.preventDefault();
   zoom *= e.deltaY < 0 ? 1.1 : 1 / 1.1;
-  zoom = Math.max(0.2, Math.min(8, zoom)); need = true;
+  zoom = Math.max(0.3, Math.min(10, zoom)); need = true;
 }, { passive: false });
 
 $('start').onclick = () => { generate(); running = true; $('pause').textContent = 'Пауза'; };
 $('pause').onclick = () => { running = !running; $('pause').textContent = running ? 'Пауза' : 'Продолжить'; };
-$('slice').oninput = () => { dirty = true; };
+$('slice').oninput = () => { need = true; };
+addEventListener('resize', resize);
 
 // при изменении параметров поля сразу пересоздаём вид (с небольшой задержкой)
 let regenTimer = 0;
 function scheduleRegen() {
   clearTimeout(regenTimer);
   regenTimer = setTimeout(() => {
-    for (const id of ['sx', 'sy', 'sz']) {
-      const v = +$(id).value;
-      if (!(v >= 4)) return;
-    }
+    for (const id of ['sx', 'sy', 'sz']) { if (!(+$(id).value >= 4)) return; }
     running = false;
     $('pause').textContent = 'Пауза';
     generate();
-  }, 150);
+  }, 250);
 }
 for (const id of ['sx', 'sy', 'sz', 'dens', 'smooth', 'seed']) {
   $(id).addEventListener('input', scheduleRegen);
   $(id).addEventListener('change', scheduleRegen);
 }
-addEventListener('resize', resize);
 
 resize();
 generate();
@@ -210,11 +286,13 @@ function loop(t) {
   const dt = Math.min(0.1, (t - last) / 1000); last = t;
   if (running) {
     acc += dt * +$('sps').value;
+    // шанс на одного соседа-мицелия за шаг: g/6 (как у прежней модели с точками роста)
+    const pg = Math.min(1, Math.max(0, +$('grow').value)) / 6;
     let k = 0;
-    while (acc >= 1 && k++ < 20) { step(); acc--; }
-    if (acc > 20) acc = 0;
+    while (acc >= 1 && k < 8) { pass(3, pg); stepCount++; acc--; k++; }
+    if (acc > 8) acc = 0;
+    if (k) { need = true; updateStats(); }
   }
-  if (dirty) { rebuild(); dirty = false; }
   if (need) { render(); need = false; }
   requestAnimationFrame(loop);
 }
