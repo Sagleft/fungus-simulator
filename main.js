@@ -26,6 +26,8 @@ uniform vec4 uSite[3];
 uniform int uNSite;
 uniform uint uSeed;
 uniform float uP;
+uniform float uBump;  // амплитуда неровности поверхности, в вокселях
+uniform float uScale; // характерный размер неровностей, в вокселях
 out uvec4 o;
 uint hsh(uint x) {
   x ^= x >> 16; x *= 0x7feb352du; x ^= x >> 15; x *= 0x846ca68bu; x ^= x >> 16; return x;
@@ -33,6 +35,22 @@ uint hsh(uint x) {
 float rnd(ivec3 p) {
   uint h = hsh(uint(p.x) + hsh(uint(p.y) + hsh(uint(p.z) + uSeed)));
   return float(h >> 8) * (1.0 / 16777216.0);
+}
+float h2(ivec2 k) {
+  uint h = hsh(uint(k.x) + hsh(uint(k.y) + uSeed * 2654435761u));
+  return float(h >> 8) * (1.0 / 16777216.0);
+}
+float vnoise(vec2 q) {
+  vec2 i = floor(q), f = fract(q);
+  f = f * f * (3.0 - 2.0 * f);
+  ivec2 k = ivec2(i);
+  return mix(mix(h2(k), h2(k + ivec2(1, 0)), f.x), mix(h2(k + ivec2(0, 1)), h2(k + ivec2(1, 1)), f.x), f.y);
+}
+// высота поверхности субстрата в колонке (x, z)
+float surfH(ivec2 c) {
+  vec2 q = vec2(c) + 0.5;
+  float n = 0.65 * vnoise(q / uScale) + 0.35 * vnoise(q / (uScale * 0.4) + 17.0);
+  return float(uFillY) + uBump * (n - 0.5) * 2.0;
 }
 uint at(ivec3 p) {
   if (p.x < 0 || p.y < 0 || p.z < 0 || p.x >= uSize.x || p.y >= uSize.y || p.z >= uSize.z) return 0u;
@@ -54,7 +72,7 @@ void main() {
   ivec3 p = ivec3(ivec2(gl_FragCoord.xy), uZ);
   uint v = 0u;
   if (uMode == 0) {
-    v = (p.y < uFillY && rnd(p) < uP) ? 1u : 0u;
+    v = (float(p.y) + 0.5 < surfH(p.xz) && rnd(p) < uP) ? 1u : 0u;
   } else {
     uint cur = at(p);
     uint a = at(p + ivec3(1,0,0)), b = at(p - ivec3(1,0,0));
@@ -209,9 +227,11 @@ function program(fs) {
 }
 const sp = program(SIM_FS), rp = program(RENDER_FS), cp = program(COARSE_FS);
 const loc = (p, names) => { const o = {}; for (const n of names) o[n] = gl.getUniformLocation(p, n); return o; };
-const su = loc(sp, ['uSrc', 'uSize', 'uZ', 'uMode', 'uFillY', 'uSeed', 'uP', 'uSite', 'uNSite']);
+const su = loc(sp, ['uSrc', 'uSize', 'uZ', 'uMode', 'uFillY', 'uSeed', 'uP', 'uSite', 'uNSite', 'uBump', 'uScale']);
 const cu = loc(cp, ['uSrc', 'uSize', 'uZ', 'uB']);
-const FILL_Y = 0.8; // доля высоты, заполняемая субстратом
+const FILL_Y = 0.75; // средняя доля высоты, заполняемая субстратом
+const BUMP = 0.12;   // амплитуда неровности поверхности, доля высоты
+const BUMP_SCALE = 0.25; // размер неровностей, доля максимального размера поля
 const ru = loc(rp, ['uSrc', 'uSize', 'uTop', 'uRes', 'uShift', 'uPos', 'uFwd', 'uRight', 'uUp', 'uTan', 'uFar']);
 
 // ---------- состояние ----------
@@ -250,6 +270,8 @@ function pass(mode, p) {
   gl.uniform1i(su.uFillY, Math.max(1, Math.round(Y * FILL_Y)));
   gl.uniform1ui(su.uSeed, (Math.random() * 4294967296) >>> 0);
   gl.uniform1f(su.uP, p);
+  gl.uniform1f(su.uBump, Y * BUMP);
+  gl.uniform1f(su.uScale, Math.max(4, Math.max(X, Z) * BUMP_SCALE));
   if (mode === 4) setSites();
   const dst = tex[1 - cur];
   for (let z = 0; z < Z; z++) {
