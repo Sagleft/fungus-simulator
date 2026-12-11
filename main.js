@@ -22,7 +22,7 @@ uniform ivec3 uSize;
 uniform int uZ;
 uniform int uMode;
 uniform int uFillY;
-uniform vec4 uSite[3];
+uniform vec4 uSite[6];
 uniform int uNSite;
 uniform uint uSeed;
 uniform float uP;
@@ -86,7 +86,7 @@ void main() {
     } else if (uMode == 4) {
       v = cur;
       if (cur == 0u || cur == 2u) {
-        for (int s = 0; s < 3; s++) {
+        for (int s = 0; s < 6; s++) {
           if (s >= uNSite) break;
           if (inFruit(p, uSite[s])) { v = 3u; break; }
         }
@@ -243,6 +243,9 @@ const CB = 8;            // размер блока грубой карты пл
 const FRUIT_RATE = 0.2;  // рост плодового тела за шаг, в вокселях
 const FRUIT_MIN = 0.7;   // доля освоенного субстрата, с которой начинается плодоношение
 let cover = 0;           // последняя измеренная доля освоенного субстрата
+const FRUIT_YIELD = 0.003; // ресурс мицелия: вокселей плодовых тел на один воксель мицелия
+const fruitVol = (r) => 1.3 * r * r * r + 1.5; // примерный объём плодового тела радиуса r, в вокселях
+let fruitPool = 0;       // общий ресурс, выданный мицелием на плодоношение (в вокселях)
 let yaw = 0.8, pitch = 0.5, zoom = 1, W = 0, H = 0, dpr = 1;
 
 function makeTex(x, y, z) {
@@ -302,7 +305,7 @@ function generate() {
   const s = $('slice');
   s.max = Y; s.value = Y;
   stepCount = 0; acc = 0; need = true;
-  sites = []; lastPick = 0; cover = 0;
+  sites = []; lastPick = 0; cover = 0; fruitPool = 0;
   updateStats();
 }
 
@@ -315,10 +318,10 @@ function tempMode() {
 }
 
 function setSites() {
-  const a = new Float32Array(12);
-  sites.forEach((s, i) => { if (i < 3) { a[i * 4] = s.x + 0.5; a[i * 4 + 1] = s.y + 0.5; a[i * 4 + 2] = s.z + 0.5; a[i * 4 + 3] = s.r; } });
+  const a = new Float32Array(24);
+  sites.forEach((s, i) => { if (i < 6) { a[i * 4] = s.x + 0.5; a[i * 4 + 1] = s.y + 0.5; a[i * 4 + 2] = s.z + 0.5; a[i * 4 + 3] = s.r; } });
   gl.uniform4fv(su.uSite, a);
-  gl.uniform1i(su.uNSite, Math.min(3, sites.length));
+  gl.uniform1i(su.uNSite, Math.min(6, sites.length));
 }
 
 function readLayer(t, z, x0, y0, w, h) {
@@ -347,7 +350,7 @@ function pickVoxel(b) {
   return cand.length ? cand[(Math.random() * cand.length) | 0] : null;
 }
 
-// выбираем 2–3 точки на поверхности среди самых плотных скоплений мицелия
+// выбираем 4–5 точек на поверхности среди самых плотных скоплений мицелия
 function pickSites() {
   const cw = Math.ceil(X / CB), ch = 1, cd = Math.ceil(Z / CB);
   const ct = gl.createTexture();
@@ -383,7 +386,7 @@ function pickSites() {
   blocks.sort((a, b) => b.cnt - a.cnt);
   const pool = blocks.slice(0, 12);
   for (let i = pool.length - 1; i > 0; i--) { const j = (Math.random() * (i + 1)) | 0; const t = pool[i]; pool[i] = pool[j]; pool[j] = t; }
-  const want = 2 + (Math.random() < 0.5 ? 1 : 0);
+  const want = 4 + (Math.random() < 0.5 ? 1 : 0);
   const chosen = [];
   for (const b of pool) {
     if (chosen.length >= want) break;
@@ -392,13 +395,24 @@ function pickSites() {
     if (v) chosen.push({ bx: b.x, bz: b.z, x: v[0], y: v[1], z: v[2], r: 1 });
   }
   sites = chosen.map((c) => ({ x: c.x, y: c.y, z: c.z, r: c.r }));
+  // ресурс мицелия фиксируется в момент выбора мест и дальше только расходуется
+  fruitPool = myc * FRUIT_YIELD;
   need = true;
 }
+
+const fruitSpent = () => sites.reduce((a, s) => a + fruitVol(s.r), 0);
 
 function fruitStep() {
   const maxR = Math.max(2, +$('fmax').value || 10);
   let grew = false;
-  for (const s of sites) if (s.r < maxR) { s.r = Math.min(maxR, s.r + FRUIT_RATE); grew = true; }
+  let spent = fruitSpent();
+  for (const s of sites) {
+    if (s.r >= maxR) continue;
+    const nr = Math.min(maxR, s.r + FRUIT_RATE);
+    const dv = fruitVol(nr) - fruitVol(s.r);
+    if (spent + dv > fruitPool) continue; // ресурса не хватает на рост
+    s.r = nr; spent += dv; grew = true;
+  }
   if (grew) pass(4, 0);
 }
 
@@ -407,7 +421,7 @@ function updateStats() {
   const m = tempMode();
   const label = m === 'grow' ? 'рост мицелия' : m === 'fruit' ? 'плодоношение' : 'покой';
   let fr = '';
-  if (sites.length) fr = '<br>Плодовых тел: ' + sites.length + ' (размеры ' + sites.map((s) => s.r.toFixed(1)).join(', ') + ' из ' + (+$('fmax').value || 10) + ')';
+  if (sites.length) fr = '<br>Плодовых тел: ' + sites.length + ' (размеры ' + sites.map((s) => s.r.toFixed(1)).join(', ') + ' из ' + (+$('fmax').value || 10) + ')' + '<br>Ресурс мицелия: ' + Math.max(0, Math.round((1 - fruitSpent() / Math.max(1, fruitPool)) * 100)) + '% осталось';
   else if (m === 'fruit') fr = cover > 0 && cover < FRUIT_MIN ? '<br>Ждём освоения субстрата: ' + Math.round(cover * 100) + '% из ' + Math.round(FRUIT_MIN * 100) + '%' : '<br>Ищем места для плодовых тел…';
   $('stats').innerHTML = 'Режим: ' + label + '<br>Шаг: ' + stepCount + '<br>Поле: ' + X + '×' + Y + '×' + Z + ' (' + (n / 1e6).toFixed(1) + ' млн вокселей)' + fr + '<br>Рост и отрисовка считаются на GPU';
 }
