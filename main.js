@@ -74,7 +74,8 @@ out vec4 o;
 uint hsh(uint x) {
   x ^= x >> 16; x *= 0x7feb352du; x ^= x >> 15; x *= 0x846ca68bu; x ^= x >> 16; return x;
 }
-void main() {
+float gHit = 1e30;
+void voxel() {
   vec3 bg = vec3(0.078, 0.086, 0.102);
   vec2 uv = (gl_FragCoord.xy - vec2(uRes.x * 0.5 + uShift, uRes.y * 0.5)) / (uRes.y * 0.5);
   vec3 d = normalize(uFwd + (uv.x * uRight + uv.y * uUp) * uTan);
@@ -107,6 +108,7 @@ void main() {
     if (c.x < 0 || c.y < 0 || c.z < 0 || c.x >= uSize.x || c.y >= uTop || c.z >= uSize.z) { v = 0u; break; }
   }
   if (v == 0u) { o = vec4(bg, 1.0); return; }
+  gHit = th;
   vec3 n = vec3(0.0);
   n[axis] = -float(st[axis]);
   float lit = 0.55 + 0.45 * (dot(n, normalize(vec3(0.4, 0.9, 0.6))) * 0.5 + 0.5);
@@ -115,6 +117,34 @@ void main() {
   base *= 0.9 + 0.2 * r;
   float f = clamp(th / uFar, 0.0, 1.0);
   o = vec4(base * lit * (1.0 - 0.5 * f), 1.0);
+}
+
+// белая рамка контейнера: рёбра полного поля, закрываются вокселями впереди
+void main() {
+  voxel();
+  vec2 uv = (gl_FragCoord.xy - vec2(uRes.x * 0.5 + uShift, uRes.y * 0.5)) / (uRes.y * 0.5);
+  vec3 d = normalize(uFwd + (uv.x * uRight + uv.y * uUp) * uTan);
+  d = vec3(abs(d.x) < 1e-5 ? 1e-5 : d.x, abs(d.y) < 1e-5 ? 1e-5 : d.y, abs(d.z) < 1e-5 ? 1e-5 : d.z);
+  vec3 inv = 1.0 / d;
+  vec3 fs = vec3(uSize);
+  vec3 t1 = (vec3(0.0) - uPos) * inv, t2 = (fs - uPos) * inv;
+  vec3 tn = min(t1, t2), tf = max(t1, t2);
+  float fmin = max(max(tn.x, tn.y), tn.z);
+  float fmax = min(min(tf.x, tf.y), tf.z);
+  if (fmax <= max(fmin, 0.0)) return;
+  float px = 2.0 * uTan / uRes.y * 1.5;
+  if (fmin > 0.0 && fmin <= gHit + 0.02) {
+    vec3 q = uPos + d * fmin;
+    vec3 dd = min(q, fs - q);
+    float w = fmin * px;
+    if (int(dd.x < w) + int(dd.y < w) + int(dd.z < w) >= 2) o = vec4(1.0);
+  }
+  if (fmax < gHit) {
+    vec3 q = uPos + d * fmax;
+    vec3 dd = min(q, fs - q);
+    float w = fmax * px;
+    if (int(dd.x < w) + int(dd.y < w) + int(dd.z < w) >= 2) o = vec4(1.0);
+  }
 }`;
 
 function program(fs) {
