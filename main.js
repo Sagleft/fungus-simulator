@@ -95,6 +95,18 @@ bool inFruit(ivec3 p, vec4 s) {
   vec2 e = vec2(dxz / (r * k), cy / (0.55 * r * k));
   return cy >= -0.15 * r && dot(e, e) <= 1.0;
 }
+// тон вокселя плодового тела 0..1: ножка светлая, шляпка темнеет к краю, чуть шума
+float fruitTone(ivec3 p, vec4 s) {
+  vec3 q = vec3(p) + 0.5 - s.xyz;
+  float r = s.w;
+  float dxz = length(q.xz);
+  float stalkR = max(0.6, 0.22 * r);
+  float n = float(hsh(uint(p.x) * 2654435761u ^ uint(p.y) * 40503u ^ uint(p.z) * 97531u) >> 8) / 16777216.0;
+  if (q.y >= -0.5 && q.y <= 1.3 * r && dxz <= stalkR) return clamp(0.04 + 0.22 * clamp(q.y / (1.3 * r), 0.0, 1.0) + 0.08 * n, 0.0, 1.0);
+  float edge = clamp(dxz / r, 0.0, 1.0);
+  float top = clamp((q.y - 1.2 * r) / (0.55 * r) * 0.5 + 0.5, 0.0, 1.0);
+  return clamp(0.42 + 0.45 * edge - 0.12 * top + 0.15 * (n - 0.5), 0.0, 1.0);
+}
 void main() {
   ivec3 p = ivec3(ivec2(gl_FragCoord.xy), uZ);
   uint v = 0u, ng = 0u;
@@ -117,7 +129,7 @@ void main() {
       if (cur == 0u || cur == 2u || cur == 4u) {
         for (int s = 0; s < 6; s++) {
           if (s >= uNSite) break;
-          if (inFruit(p, uSite[s])) { v = 3u; break; }
+          if (inFruit(p, uSite[s])) { v = 3u; ng = 1u + uint(fruitTone(p, uSite[s]) * 200.0); break; }
         }
       }
     } else {
@@ -191,7 +203,14 @@ vec3 shade(uint v, ivec3 c, int axis, ivec3 st, float th) {
   n[axis] = -float(st[axis]);
   float lit = 0.55 + 0.45 * (dot(n, normalize(vec3(0.4, 0.9, 0.6))) * 0.5 + 0.5);
   float r = float(hsh(uint(c.x) + hsh(uint(c.y) + hsh(uint(c.z)))) >> 8) * (1.0 / 16777216.0);
-  vec3 base = v == 3u ? vec3(0.85, 0.48, 0.20) : ((v == 2u || v == 4u) ? vec3(0.96, 0.96, 0.91) : vec3(0.30, 0.21, 0.14));
+  vec3 base = (v == 2u || v == 4u) ? vec3(0.96, 0.96, 0.91) : vec3(0.30, 0.21, 0.14);
+  if (v == 3u) {
+    // тон плодового тела хранится во втором канале (1..201), палитра: сливочный - песочный - рыжий - тёмно-коричневый
+    uint tg = texelFetch(uSrc, c, 0).g;
+    float tn = tg == 0u ? 0.6 : clamp(float(int(tg) - 1) / 200.0, 0.0, 1.0);
+    vec3 c0 = vec3(0.93, 0.87, 0.72), c1 = vec3(0.82, 0.62, 0.36), c2 = vec3(0.72, 0.40, 0.17), c3 = vec3(0.42, 0.21, 0.10);
+    base = tn < 0.35 ? mix(c0, c1, tn / 0.35) : (tn < 0.7 ? mix(c1, c2, (tn - 0.35) / 0.35) : mix(c2, c3, (tn - 0.7) / 0.3));
+  }
   base *= 0.9 + 0.2 * r;
   float f = clamp(th / uFar, 0.0, 1.0);
   return base * lit * (1.0 - 0.5 * f);
