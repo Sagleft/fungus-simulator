@@ -440,7 +440,15 @@ cv.addEventListener('wheel', (e) => {
 $('start').onclick = () => { generate(); running = true; $('pause').textContent = 'Пауза'; };
 $('pause').onclick = () => { running = !running; $('pause').textContent = running ? 'Пауза' : 'Продолжить'; };
 $('slice').oninput = () => { need = true; };
-$('temp').addEventListener('input', () => { $('tv').textContent = String(+$('temp').value); updateStats(); });
+const tbtn = document.querySelectorAll('#tbtns button');
+function setTemp(t) {
+  $('temp').value = t;
+  $('tv').textContent = String(t);
+  tbtn.forEach((b) => { b.style.outline = +b.dataset.t === t ? '2px solid #fff' : ''; });
+  updateStats();
+}
+tbtn.forEach((b) => { b.onclick = () => setTemp(+b.dataset.t); });
+setTemp(24);
 $('fmax').addEventListener('input', updateStats);
 addEventListener('resize', resize);
 
