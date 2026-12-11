@@ -287,7 +287,7 @@ void main() {
     bool found = false;
     for (int y = uSize.y - 1; y >= 0; y--) {
       uint v = texelFetch(uSrc, ivec3(x, y, z), 0).r;
-      if (v == 2u) myc++; else if (v == 1u) sub++;
+      if (v == 2u || v == 4u) myc++; else if (v == 1u) sub++;
       if (!found && v != 0u) { found = true; if (v == 2u) cnt++; }
     }
   }
@@ -324,7 +324,7 @@ let running = false, need = true, acc = 0, stepCount = 0;
 let sites = [], lastPick = 0; // плодовые тела: {x, y, z, r}
 const CB = 8;            // размер блока грубой карты плотности
 const FRUIT_RATE = 0.2;  // рост плодового тела за шаг, в вокселях
-const FRUIT_MIN = 0.7;   // доля освоенного субстрата, с которой начинается плодоношение
+const FRUIT_MIN = 0.5;  // доля освоенного субстрата, с которой начинается плодоношение
 let cover = 0;           // последняя измеренная доля освоенного субстрата
 const FRUIT_YIELD = 0.003; // ресурс мицелия: вокселей плодовых тел на один воксель мицелия
 const fruitVol = (r) => 1.3 * r * r * r + 1.5; // примерный объём плодового тела радиуса r, в вокселях
