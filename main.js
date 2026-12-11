@@ -179,16 +179,18 @@ uniform int uB;
 out uvec4 o;
 void main() {
   int bx = int(gl_FragCoord.x) * uB, bz = uZ * uB;
-  uint cnt = 0u;
+  uint cnt = 0u, myc = 0u, sub = 0u;
   for (int k = 0; k < uB; k++) for (int i = 0; i < uB; i++) {
     int x = bx + i, z = bz + k;
     if (x >= uSize.x || z >= uSize.z) continue;
+    bool found = false;
     for (int y = uSize.y - 1; y >= 0; y--) {
       uint v = texelFetch(uSrc, ivec3(x, y, z), 0).r;
-      if (v != 0u) { if (v == 2u) cnt++; break; }
+      if (v == 2u) myc++; else if (v == 1u) sub++;
+      if (!found && v != 0u) { found = true; if (v == 2u) cnt++; }
     }
   }
-  o = uvec4(cnt, cnt, 0u, 0u);
+  o = uvec4(cnt, myc, sub, 0u);
 }`;
 
 function program(fs) {
@@ -220,6 +222,8 @@ let running = false, need = true, acc = 0, stepCount = 0;
 let sites = [], lastPick = 0; // плодовые тела: {x, y, z, r}
 const CB = 8;            // размер блока грубой карты плотности
 const FRUIT_RATE = 0.2;  // рост плодового тела за шаг, в вокселях
+const FRUIT_MIN = 0.7;   // доля освоенного субстрата, с которой начинается плодоношение
+let cover = 0;           // последняя измеренная доля освоенного субстрата
 let yaw = 0.8, pitch = 0.5, zoom = 1, W = 0, H = 0, dpr = 1;
 
 function makeTex(x, y, z) {
@@ -274,7 +278,7 @@ function generate() {
   const s = $('slice');
   s.max = Y; s.value = Y;
   stepCount = 0; acc = 0; need = true;
-  sites = []; lastPick = 0;
+  sites = []; lastPick = 0; cover = 0;
   updateStats();
 }
 
@@ -339,14 +343,19 @@ function pickSites() {
     gl.drawArrays(gl.TRIANGLES, 0, 3);
   }
   const blocks = [];
+  let myc = 0, sub = 0;
   for (let z = 0; z < cd; z++) {
     const buf = readLayer(ct, z, 0, 0, cw, ch);
     for (let y = 0; y < ch; y++) for (let x = 0; x < cw; x++) {
       const i = (y * cw + x) * 4;
-      if (buf[i + 1] > 0) blocks.push({ x, y, z, cnt: buf[i] });
+      myc += buf[i + 1]; sub += buf[i + 2];
+      if (buf[i] > 0) blocks.push({ x, y, z, cnt: buf[i] });
     }
   }
   gl.deleteTexture(ct);
+  // доля освоенного субстрата: мицелий / (мицелий + оставшийся субстрат)
+  cover = myc + sub > 0 ? myc / (myc + sub) : 0;
+  if (cover < FRUIT_MIN) { sites = []; return; }
   blocks.sort((a, b) => b.cnt - a.cnt);
   const pool = blocks.slice(0, 12);
   for (let i = pool.length - 1; i > 0; i--) { const j = (Math.random() * (i + 1)) | 0; const t = pool[i]; pool[i] = pool[j]; pool[j] = t; }
@@ -375,7 +384,7 @@ function updateStats() {
   const label = m === 'grow' ? 'рост мицелия' : m === 'fruit' ? 'плодоношение' : 'покой';
   let fr = '';
   if (sites.length) fr = '<br>Плодовых тел: ' + sites.length + ' (размеры ' + sites.map((s) => s.r.toFixed(1)).join(', ') + ' из ' + (+$('fmax').value || 10) + ')';
-  else if (m === 'fruit') fr = '<br>Ищем места для плодовых тел…';
+  else if (m === 'fruit') fr = cover > 0 && cover < FRUIT_MIN ? '<br>Ждём освоения субстрата: ' + Math.round(cover * 100) + '% из ' + Math.round(FRUIT_MIN * 100) + '%' : '<br>Ищем места для плодовых тел…';
   $('stats').innerHTML = 'Режим: ' + label + '<br>Шаг: ' + stepCount + '<br>Поле: ' + X + '×' + Y + '×' + Z + ' (' + (n / 1e6).toFixed(1) + ' млн вокселей)' + fr + '<br>Рост и отрисовка считаются на GPU';
 }
 
@@ -479,7 +488,7 @@ function loop(t) {
     const pg = Math.min(1, Math.max(0, +$('grow').value)) / 6;
     let k = 0;
     const mode = tempMode();
-    if (mode === 'fruit' && !sites.length && performance.now() - lastPick > 1000) { lastPick = performance.now(); pickSites(); }
+    if (mode === 'fruit' && !sites.length && performance.now() - lastPick > 1000) { lastPick = performance.now(); pickSites(); updateStats(); }
     if (mode === 'idle') acc = 0;
     while (mode !== 'idle' && acc >= 1 && k < 8) {
       if (mode === 'grow') pass(3, pg); else fruitStep();
