@@ -56,6 +56,32 @@ uint at(ivec3 p) {
   if (p.x < 0 || p.y < 0 || p.z < 0 || p.x >= uSize.x || p.y >= uSize.y || p.z >= uSize.z) return 0u;
   return texelFetch(uSrc, p, 0).r;
 }
+// второй канал: 255 - зерно (источник лучей), 1..27 - растущий кончик гифы с направлением (индекс среди 27 смещений +1)
+uint atG(ivec3 p) {
+  if (p.x < 0 || p.y < 0 || p.z < 0 || p.x >= uSize.x || p.y >= uSize.y || p.z >= uSize.z) return 0u;
+  return texelFetch(uSrc, p, 0).g;
+}
+float rs(ivec3 p, uint s) {
+  uint h = hsh(uint(p.x) + hsh(uint(p.y) + hsh(uint(p.z) + hsh(uSeed + s * 2654435761u))));
+  return float(h >> 8) * (1.0 / 16777216.0);
+}
+ivec3 dirOf(uint g) { int k = int(g) - 1; return ivec3(k % 3 - 1, (k / 3) % 3 - 1, k / 9 - 1); }
+uint gOf(ivec3 d) { return uint((d.x + 1) + 3 * (d.y + 1) + 9 * (d.z + 1) + 1); }
+ivec3 randDir(ivec3 p, uint s) {
+  int k = int(rs(p, s) * 26.0); if (k >= 13) k++;
+  return ivec3(k % 3 - 1, (k / 3) % 3 - 1, k / 9 - 1);
+}
+// направление кончика на этом шаге: иногда одна компонента меняется - нить слегка петляет
+ivec3 tipDir(ivec3 p, uint g) {
+  ivec3 d = dirOf(g);
+  if (rs(p, 1u) < 0.25) {
+    int c = int(rs(p, 2u) * 3.0), val = int(rs(p, 3u) * 3.0) - 1;
+    ivec3 e = d;
+    if (c == 0) e.x = val; else if (c == 1) e.y = val; else e.z = val;
+    if (e != ivec3(0)) d = e;
+  }
+  return d;
+}
 // форма плодового тела: ножка + шляпка, s.xyz центр основания, s.w текущий размер
 bool inFruit(ivec3 p, vec4 s) {
   vec3 q = vec3(p) + 0.5 - s.xyz;
@@ -70,11 +96,12 @@ bool inFruit(ivec3 p, vec4 s) {
 }
 void main() {
   ivec3 p = ivec3(ivec2(gl_FragCoord.xy), uZ);
-  uint v = 0u;
+  uint v = 0u, ng = 0u;
   if (uMode == 0) {
     v = (float(p.y) + 0.5 < surfH(p.xz) && rnd(p) < uP) ? 1u : 0u;
   } else {
     uint cur = at(p);
+    ng = atG(p);
     uint a = at(p + ivec3(1,0,0)), b = at(p - ivec3(1,0,0));
     uint c = at(p + ivec3(0,1,0)), d = at(p - ivec3(0,1,0));
     uint e = at(p + ivec3(0,0,1)), f = at(p - ivec3(0,0,1));
@@ -82,7 +109,8 @@ void main() {
       int n = int(a == 1u) + int(b == 1u) + int(c == 1u) + int(d == 1u) + int(e == 1u) + int(f == 1u);
       v = n > 3 ? 1u : (n < 3 ? 0u : cur);
     } else if (uMode == 2) {
-      v = (cur == 1u && rnd(p) < uP) ? 2u : cur;
+      v = cur;
+      if (cur == 1u && rnd(p) < uP) { v = 2u; ng = 255u; }
     } else if (uMode == 4) {
       v = cur;
       if (cur == 0u || cur == 2u) {
@@ -92,12 +120,39 @@ void main() {
         }
       }
     } else {
-      int n = int(a == 2u) + int(b == 2u) + int(c == 2u) + int(d == 2u) + int(e == 2u) + int(f == 2u);
+      // рост нитями: зёрна выпускают лучи во все стороны, кончики гиф идут по прямой, петляют и ветвятся
       v = cur;
-      if (cur == 1u && n > 0 && rnd(p) < 1.0 - pow(1.0 - uP, float(n))) v = 2u;
+      float pAdv = min(1.0, uP * 4.0);
+      uint g = ng;
+      if (cur == 1u) {
+        for (int k = 0; k < 27; k++) {
+          if (k == 13) continue;
+          ivec3 off = ivec3(k % 3 - 1, (k / 3) % 3 - 1, k / 9 - 1);
+          ivec3 q = p + off;
+          if (at(q) != 2u) continue;
+          uint qg = atG(q);
+          if (qg == 255u) {
+            if (rs(p, 10u + uint(k)) < uP * 0.5) { v = 2u; ng = gOf(-off); break; }
+          } else if (qg >= 1u && qg <= 27u) {
+            if (rs(q, 4u) < pAdv) {
+              ivec3 dq = tipDir(q, qg);
+              if (q + dq == p) { v = 2u; ng = gOf(dq); break; }
+            }
+          }
+        }
+      } else if (cur == 2u && g >= 1u && g <= 27u) {
+        if (rs(p, 4u) < pAdv) {
+          ivec3 dd = tipDir(p, g);
+          if (at(p + dd) == 1u) {
+            ng = rs(p, 5u) < 0.05 ? gOf(randDir(p, 8u)) : 0u; // шаг сделан, иногда ответвление
+          } else {
+            ng = rs(p, 6u) < 0.08 ? 0u : gOf(randDir(p, 7u)); // упёрлись: поворот или гибель кончика
+          }
+        }
+      }
     }
   }
-  o = uvec4(v, 0u, 0u, 0u);
+  o = uvec4(v, ng, 0u, 0u);
 }`;
 
 // Трассировка лучей по вокселям (DDA), первый непустой воксель непрозрачен
@@ -251,7 +306,7 @@ let yaw = 0.8, pitch = 0.5, zoom = 1, W = 0, H = 0, dpr = 1;
 function makeTex(x, y, z) {
   const t = gl.createTexture();
   gl.bindTexture(gl.TEXTURE_3D, t);
-  gl.texStorage3D(gl.TEXTURE_3D, 1, gl.R8UI, x, y, z);
+  gl.texStorage3D(gl.TEXTURE_3D, 1, gl.RG8UI, x, y, z);
   gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
   gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
   gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
@@ -522,8 +577,8 @@ function loop(t) {
   const dt = Math.min(0.1, (t - last) / 1000); last = t;
   if (running) {
     acc += dt * +$('sps').value;
-    // шанс на одного соседа-мицелия за шаг: g/6 (как у прежней модели с точками роста)
-    const pg = Math.min(1, Math.max(0, +$('grow').value)) / 6;
+    // шанс роста: от него зависят скорость кончиков гиф (x4) и частота выпуска лучей из зёрен (x0.5)
+    const pg = Math.min(1, Math.max(0, +$('grow').value));
     let k = 0;
     const mode = tempMode();
     if (mode === 'fruit' && !sites.length && performance.now() - lastPick > 1000) { lastPick = performance.now(); pickSites(); updateStats(); }
