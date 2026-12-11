@@ -65,7 +65,8 @@ float rs(ivec3 p, uint s) {
   uint h = hsh(uint(p.x) + hsh(uint(p.y) + hsh(uint(p.z) + hsh(uSeed + s * 2654435761u))));
   return float(h >> 8) * (1.0 / 16777216.0);
 }
-ivec3 dirOf(uint g) { int k = int(g) - 1; return ivec3(k % 3 - 1, (k / 3) % 3 - 1, k / 9 - 1); }
+// g = индекс направления (биты 0-4, 1..27) + 32 * запас шагов вверх по воздуху (биты 5-7)
+ivec3 dirOf(uint g) { int k = int(g & 31u) - 1; return ivec3(k % 3 - 1, (k / 3) % 3 - 1, k / 9 - 1); }
 uint gOf(ivec3 d) { return uint((d.x + 1) + 3 * (d.y + 1) + 9 * (d.z + 1) + 1); }
 ivec3 randDir(ivec3 p, uint s) {
   int k = int(rs(p, s) * 26.0); if (k >= 13) k++;
@@ -124,7 +125,7 @@ void main() {
       v = cur;
       float pAdv = min(1.0, uP * 4.0);
       uint g = ng;
-      if (cur == 1u) {
+      if (cur == 1u || cur == 0u) {
         for (int k = 0; k < 27; k++) {
           if (k == 13) continue;
           ivec3 off = ivec3(k % 3 - 1, (k / 3) % 3 - 1, k / 9 - 1);
@@ -132,21 +133,35 @@ void main() {
           if (at(q) != 2u) continue;
           uint qg = atG(q);
           if (qg == 255u) {
-            if (rs(p, 10u + uint(k)) < uP * 0.5) { v = 2u; ng = gOf(-off); break; }
-          } else if (qg >= 1u && qg <= 27u) {
+            if (cur == 1u && rs(p, 10u + uint(k)) < uP * 0.5) { v = 2u; ng = gOf(-off) + 4u * 32u; break; }
+          } else if (qg < 255u && (qg & 31u) != 0u) {
             if (rs(q, 4u) < pAdv) {
               ivec3 dq = tipDir(q, qg);
-              if (q + dq == p) { v = 2u; ng = gOf(dq); break; }
+              // в воздух гифа тянется вдвое медленнее и обрывается с шансом 10% за шаг
+              // вверх по воздуху можно только пока есть запас шагов (4 при выходе из субстрата), вниз и вбок - без ограничений
+              uint qb = qg >> 5;
+              bool up = dq.y > 0;
+              if (q + dq == p && (cur == 1u || ((!up || qb > 0u) && rs(q, 11u) < 0.5))) {
+                v = 2u;
+                uint nb = cur == 1u ? 4u : (up ? qb - 1u : qb);
+                ng = (cur == 1u || rs(p, 9u) < 0.9) ? gOf(dq) + nb * 32u : 0u;
+                break;
+              }
             }
           }
         }
-      } else if (cur == 2u && g >= 1u && g <= 27u) {
+      } else if (cur == 2u && g < 255u && (g & 31u) != 0u) {
         if (rs(p, 4u) < pAdv) {
           ivec3 dd = tipDir(p, g);
-          if (at(p + dd) == 1u) {
-            ng = rs(p, 5u) < 0.05 ? gOf(randDir(p, 8u)) : 0u; // шаг сделан, иногда ответвление
+          uint tv = at(p + dd);
+          uint bud = g >> 5;
+          bool noUp = tv == 0u && dd.y > 0 && bud == 0u; // запас шагов вверх по воздуху исчерпан
+          if (!noUp && tv == 0u && rs(p, 11u) >= 0.5) {
+            // воздух: тянемся медленнее, ждём следующего шага
+          } else if (!noUp && (tv == 1u || tv == 0u)) {
+            ng = rs(p, 5u) < 0.05 ? gOf(randDir(p, 8u)) + bud * 32u : 0u; // шаг сделан, иногда ответвление
           } else {
-            ng = rs(p, 6u) < 0.08 ? 0u : gOf(randDir(p, 7u)); // упёрлись: поворот или гибель кончика
+            ng = rs(p, 6u) < 0.08 ? 0u : gOf(randDir(p, 7u)) + bud * 32u; // упёрлись: поворот или гибель кончика
           }
         }
       }
